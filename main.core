@@ -1,15 +1,18 @@
 import os
 import subprocess
 import tempfile
-import sys
+import typer
 from dotenv import load_dotenv
 from openai import OpenAI
+from yaspin import yaspin
+from yaspin.spinners import Spinners
 
+# 1. Load Environment Variables
 load_dotenv()
 
 provider = os.getenv("AI_PROVIDER", "groq")
 api_key = os.getenv("AI_API_KEY")
-model_name = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
+model_name = os.getenv("AI_MODEL", "qwen/qwen3.8-27b")
 
 if provider.lower() == "groq":
     base_url = "https://api.groq.com/openai/v1"
@@ -19,98 +22,143 @@ else:
     base_url = "https://api.groq.com/openai/v1"
 
 client = OpenAI(api_key=api_key, base_url=base_url)
-print(f"[AGENT] Initialized using {provider} ({model_name})")
 
+# 2. The Agent's Brain (Prompts)
 CRITIC_PROMPT = """
-You are an expert Code Reviewer. Analyze the following Python code. 
+You are an expert Code Reviewer. Analyze the following {language} code. 
 Identify missing preconditions (input validation), postconditions (output validation), and potential edge cases.
 Output a brief list of the flaws you found.
 """
 
 BUILDER_PROMPT = """
 You are an expert Software Engineer practicing "Design by Contract".
-Based on the flaws identified, rewrite the code. 
+Based on the flaws identified, rewrite the {language} code. 
 RULES:
-1. Add assert statements at the start of functions for PRECONDITIONS.
-2. Add assert statements before returns for POSTCONDITIONS.
+1. Add assert/exception checks at the start of functions for PRECONDITIONS.
+2. Add checks before returns for POSTCONDITIONS.
 3. Add a test harness at the bottom with 3 test cases.
-Output ONLY the valid, executable Python code. No markdown formatting.
+Output ONLY the valid, executable {language} code. No markdown formatting.
 """
 
-def run_agent(file_path):
-    with open(file_path, "r", encoding="utf-8") as f:
-        original_code = f.read()
-    
-    print(f"\n[CRITIC] Analyzing {file_path}...")
-    
-    critique_response = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": CRITIC_PROMPT},
-            {"role": "user", "content": original_code}
-        ],
-        temperature=0.2
-    )
-    critique = critique_response.choices[0].message.content
-    print(f"--- CRITIQUE ---\n{critique}\n")
-
-    print("[BUILDER] Rewriting code...")
-    
-    refactor_response = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": BUILDER_PROMPT},
-            {"role": "user", "content": f"Original Code:\n{original_code}\n\nCritique:\n{critique}"}
-        ],
-        temperature=0.2
-    )
-    refactored_code = refactor_response.choices[0].message.content
-    
-    if "```python" in refactored_code:
-        refactored_code = refactored_code.split("```python")[1].split("```")[0]
-    elif "```" in refactored_code:
-        refactored_code = refactored_code.split("```")[1].split("```")[0]
-        
-    print(f"--- REFACTORED CODE ---\n{refactored_code}\n")
-
-    print("[TESTER] Executing code...")
-    
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False, encoding='utf-8') as f:
-        f.write(refactored_code)
+# 3. Local Execution Engine
+def execute_locally(code, extension):
+    with tempfile.NamedTemporaryFile(mode='w', suffix=extension, delete=False, encoding='utf-8') as f:
+        f.write(code)
         temp_file = f.name
     
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-
     try:
-        result = subprocess.run(
-            ["python", temp_file], 
-            capture_output=True, 
-            text=True, 
-            timeout=10,
-            env=env
-        )
+        if extension == ".py":
+            cmd = ["python", temp_file]
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+        elif extension == ".js":
+            cmd = ["node", temp_file]
+            env = os.environ.copy()
+        else:
+            return False, f"Local execution not supported for {extension} yet."
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=env)
         
         if result.returncode == 0:
-            print("[SUCCESS] Code passed all tests.")
+            return True, ""
         else:
-            print(f"[FAILED] {result.stderr.strip()}")
+            return False, result.stderr.strip() or result.stdout.strip()
             
+    except FileNotFoundError:
+        return False, f"Error: Runtime for {extension} not found."
+    except subprocess.TimeoutExpired:
+        return False, "Execution timed out."
     except Exception as e:
-        print(f"[ERROR] Execution Error: {e}")
+        return False, str(e)
     finally:
         try:
             os.remove(temp_file)
-        except FileNotFoundError:
+        except:
             pass
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        target_file = sys.argv[1]
-    else:
-        target_file = "test_code.py"
+# 4. The Agent Logic (The Agentic Loop)
+def run_agent(file_path, language):
+    with open(file_path, "r", encoding="utf-8") as f:
+        original_code = f.read()
+    
+    _, extension = os.path.splitext(file_path)
+    
+    # 1. The Initial Critique with Spinner
+    with yaspin(Spinners.dots, text=f"🔍 Analyzing {language} code...") as sp:
+        critique_response = client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {"role": "system", "content": CRITIC_PROMPT.format(language=language)},
+                {"role": "user", "content": original_code}
+            ],
+            temperature=0.2, timeout=30
+        )
+        critique = critique_response.choices[0].message.content
+        sp.ok("✅") # Turn spinner into a green checkmark
+    
+    typer.secho("--- CRITIQUE ---", fg=typer.colors.YELLOW)
+    typer.echo(critique)
 
-    if not os.path.exists(target_file):
-        print(f"Error: File '{target_file}' not found.")
-    else:
-        run_agent(target_file)
+    # 2. The Agentic Loop
+    max_retries = 3
+    error_feedback = ""
+
+    for attempt in range(1, max_retries + 1):
+        typer.echo(f"\n🛠️ Builder Attempt {attempt}/{max_retries}...")
+        
+        prompt_content = f"Original Code:\n{original_code}\n\nCritique:\n{critique}"
+        if error_feedback:
+            prompt_content += f"\n\nPREVIOUS ERROR: {error_feedback}\nPlease fix this specific error."
+
+        with yaspin(Spinners.line, text="🤖 Generating fix...") as sp:
+            refactor_response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": BUILDER_PROMPT.format(language=language)},
+                    {"role": "user", "content": prompt_content}
+                ],
+                temperature=0.2, timeout=30
+            )
+            refactored_code = refactor_response.choices[0].message.content
+            sp.ok("✅")
+
+        # Clean markdown
+        if f"```{language}" in refactored_code:
+            refactored_code = refactored_code.split(f"```{language}")[1].split("```")[0]
+        elif "```" in refactored_code:
+            refactored_code = refactored_code.split("```")[1].split("```")[0]
+            
+        typer.echo("🧪 Running local tests...")
+        success, error = execute_locally(refactored_code, extension)
+        
+        if success:
+            typer.secho("\n[SUCCESS] Agent successfully fixed the code!", fg=typer.colors.GREEN, bold=True)
+            with open(f"fixed_{file_path}", "w", encoding="utf-8") as f:
+                f.write(refactored_code)
+            typer.secho(f"💾 Saved fixed code to 'fixed_{file_path}'", fg=typer.colors.GREEN)
+            return
+        else:
+            typer.secho(f"[FAILED] {error}", fg=typer.colors.RED)
+            error_feedback = error
+            
+    typer.secho("\n⚠️ Agent reached maximum retries without success.", fg=typer.colors.RED, bold=True)
+
+# 5. The CLI Interface
+app = typer.Typer(help=" Contract-First AI Code Revision Agent")
+
+@app.command()
+def review(
+    file_path: str = typer.Argument(..., help="The path to the code file you want to review."),
+    language: str = typer.Option("python", "--lang", "-l", help="The programming language (e.g., python, javascript).")
+):
+    """
+    Review and fix code using Design by Contract principles.
+    """
+    if not os.path.exists(file_path):
+        typer.secho(f"Error: File '{file_path}' not found.", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+    
+    run_agent(file_path, language)
+
+if __name__ == "__main__":
+    app()
