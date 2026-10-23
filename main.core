@@ -40,23 +40,46 @@ RULES:
 Output ONLY the valid, executable {language} code. No markdown formatting.
 """
 
-# 3. Local Execution Engine
+# 3. Local Execution Engine (Multi-Language Support)
 def execute_locally(code, extension):
+    # Create a temporary file with the correct extension
     with tempfile.NamedTemporaryFile(mode='w', suffix=extension, delete=False, encoding='utf-8') as f:
         f.write(code)
         temp_file = f.name
     
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    exe_file = None
+    
     try:
+        # 1. Directly Interpreted Languages (No compilation needed)
         if extension == ".py":
             cmd = ["python", temp_file]
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "utf-8"
-        elif extension == ".js":
+        elif extension in [".js", ".mjs"]:
             cmd = ["node", temp_file]
-            env = os.environ.copy()
+        elif extension == ".rb":
+            cmd = ["ruby", temp_file]
+        elif extension == ".go":
+            cmd = ["go", "run", temp_file]
+            
+        # 2. Compiled Languages (C, C++)
+        elif extension in [".c", ".cpp", ".cc"]:
+            exe_file = temp_file + ".exe"
+            compiler = "gcc" if extension == ".c" else "g++"
+            
+            # First: Compile the code
+            compile_cmd = [compiler, temp_file, "-o", exe_file]
+            compile_result = subprocess.run(compile_cmd, capture_output=True, text=True, env=env, timeout=15)
+            if compile_result.returncode != 0:
+                return False, f"Compilation Error: {compile_result.stderr.strip()}"
+            
+            # Second: Run the compiled code
+            cmd = [exe_file]
+            
         else:
             return False, f"Local execution not supported for {extension} yet."
 
+        # Execute the final command
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=10, env=env)
         
         if result.returncode == 0:
@@ -65,14 +88,17 @@ def execute_locally(code, extension):
             return False, result.stderr.strip() or result.stdout.strip()
             
     except FileNotFoundError:
-        return False, f"Error: Runtime for {extension} not found."
+        return False, f"Error: Runtime/Compiler for '{extension}' not found. Please install it on your system."
     except subprocess.TimeoutExpired:
-        return False, "Execution timed out."
+        return False, "Execution timed out (infinite loop?)."
     except Exception as e:
         return False, str(e)
     finally:
+        # Cleanup temp files so we don't clutter the computer
         try:
             os.remove(temp_file)
+            if exe_file and os.path.exists(exe_file):
+                os.remove(exe_file)
         except:
             pass
 
@@ -144,12 +170,12 @@ def run_agent(file_path, language):
     typer.secho("\n⚠️ Agent reached maximum retries without success.", fg=typer.colors.RED, bold=True)
 
 # 5. The CLI Interface
-app = typer.Typer(help=" Contract-First AI Code Revision Agent")
+app = typer.Typer(help="Fixing Loop Agent: Contract-First AI Code Revision")
 
 @app.command()
 def review(
     file_path: str = typer.Argument(..., help="The path to the code file you want to review."),
-    language: str = typer.Option("python", "--lang", "-l", help="The programming language (e.g., python, javascript).")
+    language: str = typer.Option("python", "--lang", "-l", help="The programming language (e.g., python, javascript, cpp, c, go, ruby).")
 ):
     """
     Review and fix code using Design by Contract principles.
