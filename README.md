@@ -57,6 +57,12 @@ fixing-loop-agent examples/test.js --lang javascript
 
 The language is detected from the file extension if you leave out `--lang`.
 
+If your computer blocks `fixing-loop-agent.exe` (for example, an Application Control policy on a school or work PC), run the same tool through Python instead:
+
+```bash
+python -m fixing_loop_agent examples/hard_code.py
+```
+
 Your original file is never changed. When the agent succeeds, it saves the fixed version next to it as `fixed_<name>` (for example `examples/fixed_hard_code.py`).
 
 ## 🌐 Supported Languages
