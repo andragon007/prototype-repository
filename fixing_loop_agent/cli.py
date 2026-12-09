@@ -4,10 +4,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import typer
 from dotenv import load_dotenv
-from openai import OpenAI, OpenAIError
+from openai import OpenAI, OpenAIError, RateLimitError
 from yaspin import yaspin
 from yaspin.spinners import Spinners
 
@@ -17,6 +18,11 @@ from yaspin.spinners import Spinners
 load_dotenv(dotenv_path=os.path.join(os.getcwd(), ".env"))
 
 DEFAULT_MODEL = "qwen/qwen3.8-27b"
+# Longest answer the AI may send back. Free plans limit tokens per minute
+# (Groq's free tier allows 1000 for some models), so keep this at or below that.
+DEFAULT_MAX_TOKENS = 1000
+CRITIQUE_MAX_TOKENS = 500  # The critique is a short list, so it needs less
+RATE_LIMIT_RETRIES = 3
 PROVIDER_URLS = {
     "groq": "https://api.groq.com/openai/v1",
     "openai": "https://api.openai.com/v1",
@@ -93,26 +99,81 @@ Output ONLY the valid, executable {language} code. No markdown formatting.
 """
 
 
-def ask_model(client, model_name, system_prompt, user_content):
-    """Send one request to the AI model and return its text answer."""
+def max_tokens_setting():
+    """Read AI_MAX_TOKENS from the settings, falling back to the default."""
+    value = os.getenv("AI_MAX_TOKENS", "")
     try:
-        response = client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ],
-            temperature=0.2,
-            timeout=60,
+        return max(1, int(value)) if value.strip() else DEFAULT_MAX_TOKENS
+    except ValueError:
+        typer.secho(f"Ignoring AI_MAX_TOKENS={value!r}: it must be a whole number.", fg=typer.colors.YELLOW)
+        return DEFAULT_MAX_TOKENS
+
+
+def retry_after_seconds(error):
+    """How long the provider asks us to wait before trying again."""
+    try:
+        return min(max(float(error.response.headers.get("retry-after")), 1.0), 60.0)
+    except (AttributeError, TypeError, ValueError):
+        return 20.0
+
+
+def ask_model(client, model_name, system_prompt, user_content, max_tokens, spinner=None):
+    """Send one request to the AI model and return its text answer."""
+    for attempt in range(RATE_LIMIT_RETRIES + 1):
+        try:
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                ],
+                temperature=0.2,
+                max_tokens=max_tokens,
+                timeout=60,
+            )
+            break
+        except RateLimitError as e:
+            message = str(e)
+            too_large = "too large" in message.lower() or "max_tokens" in message.lower()
+            if too_large or attempt == RATE_LIMIT_RETRIES:
+                typer.secho(f"\nAI request failed: {message}", fg=typer.colors.RED, bold=True)
+                typer.echo(
+                    "Your AI plan's rate limit was reached. Wait a minute and try again, "
+                    "or set a lower AI_MAX_TOKENS in your .env (for example AI_MAX_TOKENS=800)."
+                )
+                raise typer.Exit(code=1)
+            wait = retry_after_seconds(e)
+            note = f"Rate limit reached, waiting {wait:.0f}s before retrying..."
+            if spinner:
+                original_text = spinner.text
+                spinner.text = note
+                time.sleep(wait)
+                spinner.text = original_text
+            else:
+                typer.echo(note)
+                time.sleep(wait)
+        except OpenAIError as e:
+            typer.secho(f"\nAI request failed: {e}", fg=typer.colors.RED, bold=True)
+            typer.echo(
+                "Check your AI_API_KEY and AI_MODEL. If the model was decommissioned, "
+                "pick a current one from your provider's model list."
+            )
+            raise typer.Exit(code=1)
+
+    choice = response.choices[0]
+    text = strip_thinking(choice.message.content or "")
+    if getattr(choice, "finish_reason", None) == "length":
+        typer.secho(
+            f"\nNote: the AI's answer was cut off at {max_tokens} tokens. "
+            "For long files, raise AI_MAX_TOKENS if your plan allows it.",
+            fg=typer.colors.YELLOW,
         )
-    except OpenAIError as e:
-        typer.secho(f"\nAI request failed: {e}", fg=typer.colors.RED, bold=True)
-        typer.echo(
-            "Check your AI_API_KEY and AI_MODEL. If the model was decommissioned, "
-            "pick a current one from your provider's model list."
-        )
-        raise typer.Exit(code=1)
-    return response.choices[0].message.content or ""
+    return text
+
+
+def strip_thinking(text):
+    """Remove <think>...</think> reasoning that some models (like Qwen) include."""
+    return re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.DOTALL).strip()
 
 
 def strip_markdown(text):
@@ -201,6 +262,7 @@ def fixed_file_path(file_path):
 def run_agent(file_path, language):
     client = get_client()
     model_name = os.getenv("AI_MODEL", DEFAULT_MODEL)
+    max_tokens = max_tokens_setting()
 
     with open(file_path, "r", encoding="utf-8") as f:
         original_code = f.read()
@@ -210,7 +272,10 @@ def run_agent(file_path, language):
 
     # 1. The Initial Critique
     with yaspin(Spinners.dots, text=f"🔍 Analyzing {language} code...") as sp:
-        critique = ask_model(client, model_name, CRITIC_PROMPT.format(language=language), original_code)
+        critique = ask_model(
+            client, model_name, CRITIC_PROMPT.format(language=language), original_code,
+            max_tokens=min(CRITIQUE_MAX_TOKENS, max_tokens), spinner=sp,
+        )
         sp.ok("✅")
 
     typer.secho("--- CRITIQUE ---", fg=typer.colors.YELLOW)
@@ -228,7 +293,10 @@ def run_agent(file_path, language):
             prompt_content += f"\n\nPREVIOUS ERROR: {error_feedback}\nPlease fix this specific error."
 
         with yaspin(Spinners.line, text="🤖 Generating fix...") as sp:
-            answer = ask_model(client, model_name, BUILDER_PROMPT.format(language=language), prompt_content)
+            answer = ask_model(
+                client, model_name, BUILDER_PROMPT.format(language=language), prompt_content,
+                max_tokens=max_tokens, spinner=sp,
+            )
             sp.ok("✅")
 
         refactored_code = strip_markdown(answer)
