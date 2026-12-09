@@ -42,6 +42,8 @@ Instead of a `.env` file, you can set `AI_API_KEY` as a system environment varia
 | **Local (Ollama)** | `AI_PROVIDER=local`, no key needed, e.g. `AI_MODEL=llama3` |
 | **Any OpenAI-compatible server** | Set `AI_BASE_URL` to the server's URL |
 
+Optional: `AI_MAX_TOKENS` sets the longest answer the AI may send back (default `1000`). Free plans such as Groq's limit tokens per minute, so lower it if you see a "Request too large" error, or raise it for long files if your plan allows.
+
 ## 💻 Usage
 
 ```bash
