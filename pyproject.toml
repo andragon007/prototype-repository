@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fixing-loop-agent"
+version = "0.3.1"
+description = "Fixing Loop Agent is an autonomous AI coding assistant that reviews, tests, and fixes your code. Using 'Design by Contract' principles, it acts as a self-correcting agent: it critiques your code, rewrites it with strict preconditions and postconditions, and automatically runs local tests. If the tests fail, it loops and fixes its own mistakes. Supports Python, JavaScript, Java, C, C++, Go, and Ruby."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "typer",
+    "openai",
+    "python-dotenv",
+    "yaspin"
+]
+
+[project.urls]
+Homepage = "https://github.com/andragon007/prototype-repository"
+PyPI = "https://pypi.org/project/fixing-loop-agent/"
+
+[project.scripts]
+fixing-loop-agent = "fixing_loop_agent.cli:app"
+
+[tool.setuptools]
+packages = ["fixing_loop_agent"]
